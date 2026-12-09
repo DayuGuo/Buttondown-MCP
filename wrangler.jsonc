@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "buttondown-mcp",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-05-01",
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "PUBLIC_ORIGIN": "https://buttondown-mcp.YOUR-SUBDOMAIN.workers.dev"
+  },
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "ARTICLE_TOOLS", "class_name": "ArticleTools" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["ArticleTools"] }
+  ]
+}

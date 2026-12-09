@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.wrangler/
+.pnpm-store/
+.dev.vars*
+.env*
+wrangler.local.jsonc
+*.secrets.json
+.DS_Store

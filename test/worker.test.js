@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+test("ChatGPT OAuth allows the owner to discover and call the deployed Worker tools", async (t) => {
+  const origin = "https://buttondown-mcp.example.test";
+  const resource = `${origin}/mcp`;
+  const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const ownerCode = randomBytes(32).toString("base64url");
+  const script = await readFile(new URL("../dist/worker.js", import.meta.url), "utf8");
+  const kvPersist = await mkdtemp(join(tmpdir(), "buttondown-mcp-test-"));
+  const options = (code) => convertV4MiniflareOptions({
+    modules: true,
+    script,
+    compatibilityDate: "2026-05-01",
+    compatibilityFlags: ["nodejs_compat", "fetch_redirect_error"],
+    bindings: { PUBLIC_ORIGIN: origin, OWNER_CODE: code, BUTTONDOWN_API_KEY: "mock-api-key" },
+    kvNamespaces: ["OAUTH_KV"],
+    kvPersist,
+    durableObjects: { ARTICLE_TOOLS: { className: "ArticleTools", useSQLite: true } },
+    outboundService: async (request) => {
+      const url = new URL(request.url);
+      assert.equal(request.method, "GET");
+      assert.equal(url.origin + url.pathname, "https://api.buttondown.com/v1/emails");
+      assert.equal(request.headers.get("Authorization"), "Token mock-api-key");
+      return Response.json({ count: 0, results: [], next: null });
+    },
+  });
+  const mf = new Miniflare(options(ownerCode));
+  t.after(async () => {
+    await mf.dispose();
+    await rm(kvPersist, { recursive: true, force: true });
+  });
+  const send = (path, init) => mf.dispatchFetch(new URL(path, origin).href, { ...init, redirect: "manual" });
+  const anonymous = await send(resource, { method: "POST" });
+  assert.equal(anonymous.status, 401);
+  assert.match(anonymous.headers.get("WWW-Authenticate"), /resource_metadata/);
+  const metadata = await send("/.well-known/oauth-protected-resource/mcp").then(response => response.json());
+  assert.equal(metadata.resource, resource);
+  assert.deepEqual(metadata.authorization_servers, [origin]);
+  const issuer = await send("/.well-known/oauth-authorization-server").then(response => response.json());
+  assert.equal(issuer.authorization_response_iss_parameter_supported, true);
+  assert.deepEqual(issuer.code_challenge_methods_supported, ["S256"]);
+
+  const register = (redirectUri) => send("/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "<Test client>", redirect_uris: [redirectUri], token_endpoint_auth_method: "none",
+    }),
+  });
+  assert.equal((await register("https://example.test/redirect")).status, 400);
+  const registration = await register(callback);
+  assert.equal(registration.status, 201);
+  const { client_id } = await registration.json();
+  const verifier = randomBytes(32).toString("base64url");
+  const parameters = new URLSearchParams({
+    client_id, redirect_uri: callback, resource, scope: "buttondown offline_access", state: "test-state",
+    response_type: "code", code_challenge_method: "S256",
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+  });
+  const startConsent = async () => {
+    const page = await send(`/authorize?${parameters}`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /&#60;Test client&#62;/);
+    const handle = html.match(/name="handle" value="([^"]+)"/)?.[1];
+    assert.ok(handle);
+    const cookie = page.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    return (owner_code, headers = { Origin: origin, Cookie: cookie }) => send("/authorize", {
+      method: "POST", headers, body: new URLSearchParams({ handle, decision: "approve", owner_code }),
+    });
+  };
+  const deny = await startConsent();
+  const denied = await deny(randomBytes(32).toString("base64url"));
+  assert.equal(new URL(denied.headers.get("Location")).searchParams.get("error"), "access_denied");
+  const approve = await startConsent();
+  assert.equal((await approve(ownerCode, { Origin: origin })).status, 400);
+  const accepted = await approve(ownerCode);
+  assert.equal(accepted.status, 303);
+  const redirect = new URL(accepted.headers.get("Location"));
+  assert.equal(redirect.origin + redirect.pathname, callback);
+  assert.equal(redirect.searchParams.get("state"), "test-state");
+  assert.equal(redirect.searchParams.get("iss"), origin);
+  const code = redirect.searchParams.get("code");
+  assert.ok(code);
+
+  const tokenRequest = (parameters) => send("/token", {
+    method: "POST", body: new URLSearchParams({ client_id, resource, ...parameters }),
+  });
+  const exchange = await tokenRequest({ grant_type: "authorization_code", code,
+    code_verifier: verifier, redirect_uri: callback });
+  assert.equal(exchange.status, 200);
+  const tokens = await exchange.json();
+  assert.deepEqual(tokens.scope.split(" ").sort(), ["buttondown", "offline_access"]);
+  const client = new Client({ name: "test", version: "1" });
+  const transport = new StreamableHTTPClientTransport(new URL(resource), {
+    requestInit: { headers: { Authorization: `Bearer ${tokens.access_token}` } },
+    fetch: (url, init) => send(String(url), init),
+  });
+  await client.connect(transport);
+  try {
+    const { tools } = await client.listTools();
+    assert.equal(tools.length, 6);
+    assert.equal(tools.find(tool => tool.name === "publish_article").annotations.destructiveHint, true);
+    const result = await client.callTool({ name: "list_articles", arguments: {} });
+    assert.ok(!result.isError, result.content[0]?.text);
+    assert.deepEqual(result.structuredContent, { articles: [], count: 0, next_page: null });
+  } finally {
+    await client.close();
+  }
+
+  const refresh = (refresh_token) => tokenRequest({ grant_type: "refresh_token", refresh_token });
+  const refreshed = await refresh(tokens.refresh_token);
+  assert.equal(refreshed.status, 200);
+  const active = await refreshed.json();
+  await mf.setOptions(options(randomBytes(32).toString("base64url")));
+  const revoked = await send(resource, {
+    method: "POST", headers: { Authorization: `Bearer ${active.access_token}` },
+  });
+  assert.equal(revoked.status, 401);
+  assert.equal((await refresh(active.refresh_token)).status, 400);
+});

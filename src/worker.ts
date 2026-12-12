@@ -14,10 +14,21 @@ interface Env extends OAuthEnv {
 const headers = { "Cache-Control": "no-store" };
 const providers = new Map<string, ReturnType<typeof createOAuthProvider<Env>>>();
 
+// Accept one trailing slash. A path, query, or credential still does not match.
+function allowsRequestOrigin(requestOrigin: string, configured: string): boolean {
+  try {
+    const configuredUrl = new URL(configured);
+    return configuredUrl.pathname === "/" && !configuredUrl.username && !configuredUrl.password
+      && !configuredUrl.search && !configuredUrl.hash && configuredUrl.origin === requestOrigin;
+  } catch {
+    return false;
+  }
+}
+
 export default {
   fetch(request, env, context) {
     const url = new URL(request.url);
-    if (url.origin !== env.PUBLIC_ORIGIN) {
+    if (!allowsRequestOrigin(url.origin, env.PUBLIC_ORIGIN)) {
       if (url.pathname === "/" && request.method === "GET") {
         return Response.json({ name: "Buttondown MCP", status: "misconfigured" }, { status: 404, headers });
       }

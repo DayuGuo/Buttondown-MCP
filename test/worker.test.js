@@ -193,37 +193,72 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
   }
 });
 
-test("health hides secret values and rejects a bearer token copied from the owner code", async (t) => {
+test("unset or empty access tokens do not authorize, and PUBLIC_ORIGIN ignores one trailing slash", async (t) => {
   const origin = "https://buttondown-mcp.example.test";
   const code = randomBytes(32).toString("base64url");
+  const presented = randomBytes(32).toString("base64url");
   const script = await readFile(new URL("../dist/worker.js", import.meta.url), "utf8");
   const kvPersist = await mkdtemp(join(tmpdir(), "buttondown-mcp-test-"));
+  const initialize = {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "setup-check", version: "1.0.0" } },
+    }),
+  };
   const options = (bindings) => convertV4MiniflareOptions({
     modules: true,
     script,
     compatibilityDate: "2026-05-01",
     compatibilityFlags: ["nodejs_compat", "fetch_redirect_error"],
-    bindings: { PUBLIC_ORIGIN: origin, ...bindings },
+    bindings: { PUBLIC_ORIGIN: `${origin}/`, ...bindings },
     kvNamespaces: ["OAUTH_KV"],
     kvPersist,
     durableObjects: { ARTICLE_TOOLS: { className: "ArticleTools", useSQLite: true } },
   });
-  const mf = new Miniflare(options({
-    OWNER_CODE: code, MCP_ACCESS_TOKEN: code, BUTTONDOWN_API_KEY: "mock-api-key",
-  }));
+  const mf = new Miniflare(options({ OWNER_CODE: code, BUTTONDOWN_API_KEY: "mock-api-key" }));
   t.after(async () => {
     await mf.dispose();
     await rm(kvPersist, { recursive: true, force: true });
   });
+  const assertUnauthorized = async (authorization) => {
+    const headers = { ...initialize.headers };
+    if (authorization) headers.Authorization = authorization;
+    const response = await mf.dispatchFetch(`${origin}/mcp`, { ...initialize, headers });
+    assert.equal(response.status, 401);
+    assert.match(response.headers.get("WWW-Authenticate") ?? "", /resource_metadata/);
+    assert.equal((await response.text()).includes(code), false);
+  };
   const health = await mf.dispatchFetch(`${origin}/`).then((response) => response.json());
   assert.equal(health.status, "ready");
   assert.equal(health.owner_code_configured, true);
   assert.equal(health.access_token_configured, false);
   assert.equal(JSON.stringify(health).includes(code), false);
-  const denied = await mf.dispatchFetch(`${origin}/mcp`, {
-    method: "POST", headers: { Authorization: `Bearer ${code}` },
-  });
-  assert.equal(denied.status, 401);
+  await assertUnauthorized();
+  await assertUnauthorized(`Bearer ${presented}`);
+  await assertUnauthorized(`Bearer ${code}`);
+  await assertUnauthorized("Bearer ");
+  for (const accessToken of ["", "short", code]) {
+    await mf.setOptions(options({
+      OWNER_CODE: code, BUTTONDOWN_API_KEY: "mock-api-key", MCP_ACCESS_TOKEN: accessToken,
+    }));
+    const configured = await mf.dispatchFetch(`${origin}/`).then((response) => response.json());
+    assert.equal(configured.status, "ready");
+    assert.equal(configured.access_token_configured, false);
+    await assertUnauthorized(`Bearer ${presented}`);
+    await assertUnauthorized(`Bearer ${accessToken}`);
+    await assertUnauthorized(`Bearer ${code}`);
+  }
+  await mf.setOptions(options({
+    PUBLIC_ORIGIN: `${origin}/mcp`, OWNER_CODE: code, BUTTONDOWN_API_KEY: "mock-api-key",
+  }));
+  const misconfigured = await mf.dispatchFetch(`${origin}/`);
+  assert.equal(misconfigured.status, 404);
+  assert.equal((await misconfigured.json()).status, "misconfigured");
   await mf.setOptions(options({ OWNER_CODE: code }));
   const incomplete = await mf.dispatchFetch(`${origin}/`).then((response) => response.json());
   assert.equal(incomplete.status, "setup_required");

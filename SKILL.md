@@ -43,14 +43,7 @@ Worker 源站是 `https://` 加主机名，没有路径，也没有末尾斜杠�
    ```
 
    输出必须是 `11.25.0`。Wrangler 不需要全局安装，它在仓库的开发依赖里。
-4. 用户有一个能创建 Worker 和 KV 的 Cloudflare 账号。不要向用户要 API Token。登录由用户在自己的终端完成：
-
-   ```sh
-   pnpm exec wrangler login
-   pnpm exec wrangler whoami
-   ```
-
-   `whoami` 打印已登录即可。它不显示 workers.dev 子域名；子域名以后面 `wrangler deploy` 打印的 URL 为准。如果 `whoami` 要求重新登录，停下来等用户完成浏览器登录。
+4. 用户有一个能创建 Worker 和 KV 的 Cloudflare 账号。这一步先确认有账号即可。不要向用户要 API Token，也不要在克隆和 `pnpm install` 之前运行 `wrangler`：项目依赖还没装，`pnpm exec wrangler` 会失败。
 5. 用户有 Buttondown 账号，并且能打开 API 密钥页面。密钥本身这一步还不创建。
 
 ## 2. 取 v1.0.0 的代码
@@ -74,7 +67,16 @@ cd Buttondown-MCP
 pnpm install --frozen-lockfile
 ```
 
-## 4. 写本地 Wrangler 配置
+## 4. 登录 Cloudflare，再写本地 Wrangler 配置
+
+后面的命令都在仓库根目录运行。登录交给用户在自己的终端完成。不要向用户要 API Token。
+
+```sh
+pnpm exec wrangler login
+pnpm exec wrangler whoami
+```
+
+`whoami` 打印已登录即可。它不显示 workers.dev 子域名；子域名以后面 `pnpm run deploy` 打印的 URL 为准。如果它要求重新登录，停下来等用户完成浏览器登录。
 
 ```sh
 cp wrangler.jsonc wrangler.local.jsonc
@@ -90,8 +92,6 @@ pnpm exec wrangler kv namespace create buttondown-mcp-oauth-kv --config wrangler
 
 然后打开 `wrangler.local.jsonc`，确认 `kv_namespaces` 仍然只有一项，`binding` 仍是 `OAUTH_KV`，并且 `id` 已变成真实的命名空间 id。这个 id 不是密钥。如果出现第二个绑定，删掉它，只保留 `OAUTH_KV` 那一项。没有 `--binding OAUTH_KV` 时，Wrangler 可能按命名空间名字另加一个绑定，真正部署时会因为 `OAUTH_KV` 缺少 `id` 而失败。`pnpm run build` 的 dry-run 不会检查这个 id，不能拿它当部署成功。
 
-如果 Wrangler 询问是否注册 workers.dev 子域名，把终端交给用户回答。不要替用户编一个子域名。
-
 ## 5. 让用户创建 Buttondown 密钥
 
 请用户在 Buttondown 打开 **API → Keys → New**，按 <https://docs.buttondown.com/api-authentication> 创建一把专用密钥：
@@ -104,11 +104,13 @@ pnpm exec wrangler kv namespace create buttondown-mcp-oauth-kv --config wrangler
 
 ## 6. 第一次部署，并修正源站
 
+如果 Wrangler 询问是否注册 workers.dev 子域名，把终端交给用户回答。不要替用户编一个子域名。这个提示出现在部署时，不是创建 KV 时。
+
 ```sh
 pnpm run deploy
 ```
 
-从输出里找到部署后的 `https://….workers.dev` 地址。把 `wrangler.local.jsonc` 里的 `PUBLIC_ORIGIN` 改成这个源站：保留 `https://` 和主机名，去掉路径和末尾斜杠。主机名里的第一段要和同一个文件里的 `name` 一致；默认是 `buttondown-mcp`。改完再部署一次：
+从输出里找到部署后的 `https://….workers.dev` 地址。把 `wrangler.local.jsonc` 里的 `PUBLIC_ORIGIN` 改成这个源站：保留 `https://` 和主机名。末尾一个斜杠可以保留，服务器会忽略它。不要带路径、查询串或用户名。主机名里的第一段要和同一个文件里的 `name` 一致；默认是 `buttondown-mcp`。改完再部署一次：
 
 ```sh
 pnpm run deploy
@@ -118,7 +120,7 @@ pnpm run deploy
 
 ## 7. 由用户写入三项密钥
 
-停下来，把下面的说明交给用户，等用户说三项都已写完。代理不要自己执行会打印密钥的命令。
+停下来，把下面的说明交给用户，等用户说三项都已写完。仍在仓库根目录。代理不要自己执行会打印密钥的命令。
 
 用户在自己的终端、仓库根目录里生成两个不同的值。每个值都是 32 字节的 base64url，长度 43，字符只含 `A–Z`、`a–z`、`0–9`、`_`、`-`。两个值不能相同。把它们存进密码管理器。
 
@@ -145,8 +147,10 @@ pnpm exec wrangler secret put MCP_ACCESS_TOKEN --config wrangler.local.jsonc
 代理可以运行不带密钥的检查。把 `<origin>` 换成第 6 步的源站。
 
 ```sh
-curl -fsS "https://<origin>/"
+curl -sS "https://<origin>/"
 ```
+
+不要加 `-f`。源站写错时 HTTP 状态是 404，`-f` 会藏住正文里的 `misconfigured`。
 
 期望类似：
 
@@ -167,6 +171,8 @@ curl -sS -D - -o /dev/null -X POST "https://<origin>/mcp" \
 期望 HTTP `401`，并且 `WWW-Authenticate` 里有 `resource_metadata`。
 
 带令牌的工具调用由用户在自己的终端运行。代理不要运行，也不要看到令牌。用户把访问令牌读进环境变量后执行：
+
+在 bash 或 zsh 里运行。`read -rs` 不会显示输入；粘贴访问令牌后按回车。
 
 ```sh
 read -rs BUTTONDOWN_MCP_ACCESS_TOKEN

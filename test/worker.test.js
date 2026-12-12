@@ -13,6 +13,7 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
   const resource = `${origin}/mcp`;
   const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
   const ownerCode = randomBytes(32).toString("base64url");
+  const accessToken = randomBytes(32).toString("base64url");
   const script = await readFile(new URL("../dist/worker.js", import.meta.url), "utf8");
   const kvPersist = await mkdtemp(join(tmpdir(), "buttondown-mcp-test-"));
   const options = (code) => convertV4MiniflareOptions({
@@ -20,7 +21,7 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
     script,
     compatibilityDate: "2026-05-01",
     compatibilityFlags: ["nodejs_compat", "fetch_redirect_error"],
-    bindings: { PUBLIC_ORIGIN: origin, OWNER_CODE: code, BUTTONDOWN_API_KEY: "mock-api-key" },
+    bindings: { PUBLIC_ORIGIN: origin, OWNER_CODE: code, MCP_ACCESS_TOKEN: accessToken, BUTTONDOWN_API_KEY: "mock-api-key" },
     kvNamespaces: ["OAUTH_KV"],
     kvPersist,
     durableObjects: { ARTICLE_TOOLS: { className: "ArticleTools", useSQLite: true } },
@@ -38,6 +39,19 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
     await rm(kvPersist, { recursive: true, force: true });
   });
   const send = (path, init) => mf.dispatchFetch(new URL(path, origin).href, { ...init, redirect: "manual" });
+  const root = await send("/");
+  assert.equal(root.status, 200);
+  assert.deepEqual(await root.json(), {
+    name: "Buttondown MCP",
+    endpoint: "/mcp",
+    status: "ready",
+    buttondown_api_key_configured: true,
+    owner_code_configured: true,
+    access_token_configured: true,
+  });
+  const wrongHost = await mf.dispatchFetch("https://wrong.example/");
+  assert.equal(wrongHost.status, 404);
+  assert.equal((await wrongHost.json()).status, "misconfigured");
   const anonymous = await send(resource, { method: "POST" });
   assert.equal(anonymous.status, 401);
   assert.match(anonymous.headers.get("WWW-Authenticate"), /resource_metadata/);
@@ -56,10 +70,33 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
     }),
   });
   assert.equal((await register("https://example.test/redirect")).status, 400);
+  assert.equal((await register("http://127.0.0.1.evil.test/callback")).status, 400);
+  assert.equal((await register("https://www.cursor.com.evil.test/agents/mcp/oauth/callback")).status, 400);
+  assert.equal((await register("http://127.0.0.1:3118/callback/../../etc")).status, 400);
+  for (const redirectUri of [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://www.cursor.com/agents/mcp/oauth/callback",
+    "http://127.0.0.1:3118/callback",
+    "http://localhost:8787/callback",
+    "http://127.0.0.1:54321/callback/XuuuHAzzHOni",
+  ]) {
+    assert.equal((await register(redirectUri)).status, 201, redirectUri);
+  }
   const registration = await register(callback);
   assert.equal(registration.status, 201);
   const { client_id } = await registration.json();
   const verifier = randomBytes(32).toString("base64url");
+  const loopbackCallback = "http://127.0.0.1:3118/callback";
+  const loopbackRegistration = await register(loopbackCallback);
+  const { client_id: loopbackClient } = await loopbackRegistration.json();
+  const loopbackPage = await send(`/authorize?${new URLSearchParams({
+    client_id: loopbackClient, redirect_uri: loopbackCallback, resource, scope: "buttondown", state: "loop",
+    response_type: "code", code_challenge_method: "S256",
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+  })}`);
+  assert.equal(loopbackPage.status, 200);
+  assert.match(await loopbackPage.text(), /本机程序/);
+  assert.match(loopbackPage.headers.get("content-security-policy"), /http:\/\/127\.0\.0\.1:\*/);
   const parameters = new URLSearchParams({
     client_id, redirect_uri: callback, resource, scope: "buttondown offline_access", state: "test-state",
     response_type: "code", code_challenge_method: "S256",
@@ -70,6 +107,7 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.match(html, /&#60;Test client&#62;/);
+    assert.doesNotMatch(html, /本机程序/);
     const handle = html.match(/name="handle" value="([^"]+)"/)?.[1];
     assert.ok(handle);
     const cookie = page.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
@@ -116,6 +154,22 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
     await client.close();
   }
 
+  const bearerClient = new Client({ name: "bearer-test", version: "1" });
+  const bearerTransport = new StreamableHTTPClientTransport(new URL(resource), {
+    requestInit: { headers: { Authorization: `Bearer ${accessToken}`, Origin: "https://claude.ai" } },
+    fetch: (url, init) => send(String(url), init),
+  });
+  await bearerClient.connect(bearerTransport);
+  try {
+    const listed = await bearerClient.listTools();
+    assert.equal(listed.tools.length, 6);
+  } finally {
+    await bearerClient.close();
+  }
+  assert.equal((await send(resource, {
+    method: "POST", headers: { Authorization: `Bearer ${ownerCode}`, Origin: "https://claude.ai" },
+  })).status, 401);
+
   const refresh = (refresh_token) => tokenRequest({ grant_type: "refresh_token", refresh_token });
   const refreshed = await refresh(tokens.refresh_token);
   assert.equal(refreshed.status, 200);
@@ -126,4 +180,53 @@ test("ChatGPT OAuth allows the owner to discover and call the deployed Worker to
   });
   assert.equal(revoked.status, 401);
   assert.equal((await refresh(active.refresh_token)).status, 400);
+  const bearerAfterRotation = new Client({ name: "bearer-after-rotation", version: "1" });
+  const bearerAfterTransport = new StreamableHTTPClientTransport(new URL(resource), {
+    requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+    fetch: (url, init) => send(String(url), init),
+  });
+  await bearerAfterRotation.connect(bearerAfterTransport);
+  try {
+    assert.equal((await bearerAfterRotation.listTools()).tools.length, 6);
+  } finally {
+    await bearerAfterRotation.close();
+  }
+});
+
+test("health hides secret values and rejects a bearer token copied from the owner code", async (t) => {
+  const origin = "https://buttondown-mcp.example.test";
+  const code = randomBytes(32).toString("base64url");
+  const script = await readFile(new URL("../dist/worker.js", import.meta.url), "utf8");
+  const kvPersist = await mkdtemp(join(tmpdir(), "buttondown-mcp-test-"));
+  const options = (bindings) => convertV4MiniflareOptions({
+    modules: true,
+    script,
+    compatibilityDate: "2026-05-01",
+    compatibilityFlags: ["nodejs_compat", "fetch_redirect_error"],
+    bindings: { PUBLIC_ORIGIN: origin, ...bindings },
+    kvNamespaces: ["OAUTH_KV"],
+    kvPersist,
+    durableObjects: { ARTICLE_TOOLS: { className: "ArticleTools", useSQLite: true } },
+  });
+  const mf = new Miniflare(options({
+    OWNER_CODE: code, MCP_ACCESS_TOKEN: code, BUTTONDOWN_API_KEY: "mock-api-key",
+  }));
+  t.after(async () => {
+    await mf.dispose();
+    await rm(kvPersist, { recursive: true, force: true });
+  });
+  const health = await mf.dispatchFetch(`${origin}/`).then((response) => response.json());
+  assert.equal(health.status, "ready");
+  assert.equal(health.owner_code_configured, true);
+  assert.equal(health.access_token_configured, false);
+  assert.equal(JSON.stringify(health).includes(code), false);
+  const denied = await mf.dispatchFetch(`${origin}/mcp`, {
+    method: "POST", headers: { Authorization: `Bearer ${code}` },
+  });
+  assert.equal(denied.status, 401);
+  await mf.setOptions(options({ OWNER_CODE: code }));
+  const incomplete = await mf.dispatchFetch(`${origin}/`).then((response) => response.json());
+  assert.equal(incomplete.status, "setup_required");
+  assert.equal(incomplete.buttondown_api_key_configured, false);
+  assert.equal(incomplete.access_token_configured, false);
 });

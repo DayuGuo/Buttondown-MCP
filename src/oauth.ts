@@ -6,6 +6,7 @@ import OAuthProvider, {
   type OAuthHelpers,
   type OAuthResourceAuth,
 } from "@cloudflare/workers-oauth-provider";
+import { isAllowedRedirectUri } from "./redirects.ts";
 
 export interface OAuthEnv {
   OAUTH_KV: KVNamespace;
@@ -20,7 +21,6 @@ interface OwnerGrant {
 export const OWNER_SCOPE = "buttondown";
 const OWNER_ID = "owner";
 const OWNER_CODE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
-const CHATGPT_CALLBACK = /^https:\/\/chatgpt\.com\/(?:connector_platform_oauth_redirect|connector\/oauth\/[A-Za-z0-9_-]+)$/;
 const AUTHORIZE_PATH = "/authorize";
 const MCP_PATH = "/mcp";
 const RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
@@ -32,6 +32,18 @@ type McpHandler<Env> = Pick<Required<ExportedHandler<Env>>, "fetch">;
 
 export function isOwnerCodeConfigured(value: unknown): value is string {
   return typeof value === "string" && OWNER_CODE_PATTERN.test(value);
+}
+
+// The access token is a second secret so the OAuth connection code is not also a bearer credential.
+export function isAccessTokenConfigured(token: unknown, ownerCode: unknown): token is string {
+  if (!isOwnerCodeConfigured(token)) return false;
+  return !(typeof ownerCode === "string" && sameSecret(ownerCode, token));
+}
+
+export function requestHasAccessToken(token: unknown, ownerCode: unknown, authorization: string | null): boolean {
+  if (!isAccessTokenConfigured(token, ownerCode) || !authorization) return false;
+  const match = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(authorization.trim());
+  return match !== null && sameSecret(token, match[1]);
 }
 
 function sameSecret(expected: string, submitted: string): boolean {
@@ -58,7 +70,7 @@ function escapeHtml(value: string): string {
 
 function browserHeaders(headers = new Headers()): Headers {
   headers.set("Cache-Control", "no-store");
-  headers.set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://chatgpt.com");
+  headers.set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://chatgpt.com https://claude.ai https://www.cursor.com http://127.0.0.1:* http://localhost:*");
   headers.set("Referrer-Policy", "same-origin");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
@@ -100,7 +112,7 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
   const oauth = env.OAUTH_PROVIDER;
   if (request.method === "GET") {
     const auth = await oauth.parseAuthRequest(request);
-    if (!CHATGPT_CALLBACK.test(auth.redirectUri)) return new Response(null, { status: 400 });
+    if (!isAllowedRedirectUri(auth.redirectUri)) return new Response(null, { status: 400 });
     if (!auth.codeChallenge || auth.codeChallengeMethod !== "S256") {
       return redirect(authorizationErrorRedirect(auth, "invalid_request", "S256 PKCE is required."));
     }
@@ -111,12 +123,19 @@ async function authorize(request: Request, env: AuthEnv): Promise<Response> {
     const { clientName, redirectHost } = await oauth.describeConsent(auth);
     const { handle, headers } = await oauth.beginConsent(auth);
     headers.set("Content-Type", "text/html; charset=utf-8");
+    const redirectHostName = (() => {
+      try { return new URL(auth.redirectUri).hostname; } catch { return ""; }
+    })();
+    const loopbackWarning = redirectHostName === "127.0.0.1" || redirectHostName === "localhost"
+      ? `<p>回调地址在这台电脑上（${escapeHtml(redirectHostName)}）。任何本机程序都可能收到这次授权，请确认是你自己发起的连接。</p>`
+      : "";
     const html = `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>连接 Buttondown MCP</title></head>
 <body><main>
   <h1>连接 Buttondown MCP</h1>
   <p>应用 <strong>${escapeHtml(clientName)}</strong> 请求读取文章、保存草稿并以你的 Buttondown 账号发布。授权后将返回 <strong>${escapeHtml(redirectHost)}</strong>。</p>
+  ${loopbackWarning}
   <form method="post" action="${AUTHORIZE_PATH}">
     <input type="hidden" name="handle" value="${escapeHtml(handle)}">
     <p><label for="owner_code">个人连接码</label>
@@ -184,7 +203,7 @@ export function createOAuthProvider<Env extends OAuthEnv>(publicOrigin: string, 
         } catch (error) {
           if (!(error instanceof AuthorizationError)) throw error;
           if (error.redirectTo) return redirect(error.redirectTo);
-          return new Response("授权请求无效或已过期，请在 ChatGPT 中重新连接。", {
+          return new Response("授权请求无效或已过期，请在客户端里重新连接。", {
             status: 400,
             headers: browserHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
           });
@@ -204,8 +223,8 @@ export function createOAuthProvider<Env extends OAuthEnv>(publicOrigin: string, 
     clientRegistrationCallback({ clientMetadata }) {
       const callbacks = clientMetadata.redirect_uris;
       if (!Array.isArray(callbacks) || !callbacks.length || !callbacks.every((uri: unknown) =>
-        typeof uri === "string" && CHATGPT_CALLBACK.test(uri))) {
-        return { code: "invalid_redirect_uri", description: "Use the ChatGPT web OAuth callback." };
+        typeof uri === "string" && isAllowedRedirectUri(uri))) {
+        return { code: "invalid_redirect_uri", description: "Use a supported MCP client callback or a loopback /callback URL." };
       }
     },
     async tokenExchangeCallback({ env, props, userId }) {
